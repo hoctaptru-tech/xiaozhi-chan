@@ -5,6 +5,7 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <string>
 
@@ -440,12 +441,28 @@ const char* FaceAlias(const char* emotion) {
     }
     return "neutral";
 }
+
+bool IsClockStatus(const char* status) {
+    return strlen(status) == 5 &&
+           std::isdigit(static_cast<unsigned char>(status[0])) &&
+           std::isdigit(static_cast<unsigned char>(status[1])) &&
+           status[2] == ':' &&
+           std::isdigit(static_cast<unsigned char>(status[3])) &&
+           std::isdigit(static_cast<unsigned char>(status[4]));
+}
 }  // namespace
 
-// Returns true if an animated face was shown (or is already showing).
-bool OledDisplay::ShowFaceGif(const char* emotion) {
+// ---- Face-only mode: which face for which state (edit the names to taste) ----
+// Names must match a GIF in main/boards/chan/emoji/ (file name without ".gif").
+static const char* const kFaceIdle = "sleepy";          // waiting for the wake word
+static const char* const kFaceConnecting = "surprised";  // just woken up
+static const char* const kFaceListening = "neutral";    // listening to the user
+static const char* const kFaceSpeakingDefault = "happy";  // answering, if the server sent no emotion
+
+// Returns true if an animated face was shown (or is already showing). Caller holds DisplayLockGuard.
+bool OledDisplay::ShowFaceGifLocked(const char* emotion) {
     auto collection = static_cast<LvglTheme*>(current_theme_)->emoji_collection();
-    if (collection == nullptr) {
+    if (collection == nullptr || emoji_image_ == nullptr) {
         return false;
     }
 
@@ -465,12 +482,11 @@ bool OledDisplay::ShowFaceGif(const char* emotion) {
         return false;
     }
 
-    DisplayLockGuard lock(this);
-    if (emoji_image_ == nullptr) {
-        return false;
-    }
-    // Same face already playing: don't restart it (avoids flicker and extra work)
+    // Same face already playing/loaded: don't restart it (avoids flicker and extra work)
     if (gif_controller_ && name == current_face_) {
+        if (!panel_off_ && !gif_controller_->IsPlaying()) {
+            gif_controller_->Resume();
+        }
         return true;
     }
     if (gif_controller_) {
@@ -489,7 +505,9 @@ bool OledDisplay::ShowFaceGif(const char* emotion) {
         gif_controller_->SetFrameCallback(
             [this]() { lv_image_set_src(emoji_image_, gif_controller_->image_dsc()); });
         lv_image_set_src(emoji_image_, gif_controller_->image_dsc());
-        gif_controller_->Start();
+        if (!panel_off_) {
+            gif_controller_->Start();
+        }
     } else {
         lv_image_set_src(emoji_image_, image->image_dsc());
     }
@@ -500,18 +518,25 @@ bool OledDisplay::ShowFaceGif(const char* emotion) {
     return true;
 }
 
-// ---- Face-only mode: which face for which state (edit the names to taste) ----
-// Names must match a GIF in main/boards/chan/emoji/ (file name without ".gif").
-static const char* const kFaceIdle = "sleepy";          // waiting for the wake word
-static const char* const kFaceConnecting = "surprised";  // just woken up
-static const char* const kFaceListening = "neutral";    // listening to the user
-static const char* const kFaceSpeakingDefault = "happy";  // answering, if the server sent no emotion
+const char* OledDisplay::ResolveFaceLocked(const char* emotion) const {
+    switch (face_state_) {
+        case FaceState::kIdle:
+            return kFaceIdle;
+        case FaceState::kConnecting:
+            return kFaceConnecting;
+        case FaceState::kListening:
+            return kFaceListening;
+        default:
+            return emotion;
+    }
+}
 
 void OledDisplay::SetStatus(const char* status) {
     LvglDisplay::SetStatus(status);
-    if (!face_only_ || status == nullptr) {
+    if (!face_only_ || status == nullptr || IsClockStatus(status)) {
         return;
     }
+    DisplayLockGuard lock(this);
     if (strcmp(status, Lang::Strings::STANDBY) == 0) {
         face_state_ = FaceState::kIdle;
         server_emotion_.clear();
@@ -525,47 +550,41 @@ void OledDisplay::SetStatus(const char* status) {
         face_state_ = FaceState::kSpeaking;
         // The application does not set an emotion when it starts speaking,
         // so pick the face here: the server's emotion if it already arrived.
-        ApplyFace(server_emotion_.empty() ? kFaceSpeakingDefault : server_emotion_.c_str());
+        if (!panel_off_) {
+            const char* face = server_emotion_.empty() ? kFaceSpeakingDefault : server_emotion_.c_str();
+            ShowFaceGifLocked(ResolveFaceLocked(face));
+        }
     } else {
         face_state_ = FaceState::kOther;
     }
 }
 
-void OledDisplay::ApplyFace(const char* emotion) {
-    const char* face = emotion;
-    switch (face_state_) {
-        case FaceState::kIdle:
-            face = kFaceIdle;
-            break;
-        case FaceState::kConnecting:
-            face = kFaceConnecting;
-            break;
-        case FaceState::kListening:
-            face = kFaceListening;
-            break;
-        default:
-            break;
-    }
-    ShowFaceGif(face);
-}
-
 void OledDisplay::SetEmotion(const char* emotion) {
-    if (face_only_ && emoji_image_ != nullptr) {
-        // The application itself only ever asks for "neutral" outside of speaking,
-        // so any other emotion comes from the server: remember it for the answer.
-        if (strcmp(emotion, "neutral") != 0 && (face_state_ == FaceState::kConnecting ||
-                                                face_state_ == FaceState::kListening ||
-                                                face_state_ == FaceState::kSpeaking)) {
-            server_emotion_ = emotion;
-        }
-        const char* face = emotion;
-        if (face_state_ == FaceState::kSpeaking && strcmp(emotion, "neutral") == 0 &&
-            !server_emotion_.empty()) {
-            face = server_emotion_.c_str();
-        }
-        ApplyFace(face);
-        if (!current_face_.empty()) {
-            return;  // an animated face is showing
+    if (emotion == nullptr) {
+        return;
+    }
+    if (face_only_) {
+        DisplayLockGuard lock(this);
+        if (emoji_image_ != nullptr) {
+            // The application itself only ever asks for "neutral" outside of speaking,
+            // so any other emotion comes from the server: remember it for the answer.
+            if (strcmp(emotion, "neutral") != 0 && (face_state_ == FaceState::kConnecting ||
+                                                    face_state_ == FaceState::kListening ||
+                                                    face_state_ == FaceState::kSpeaking)) {
+                server_emotion_ = emotion;
+            }
+            const char* face = emotion;
+            if (face_state_ == FaceState::kSpeaking && strcmp(emotion, "neutral") == 0 &&
+                !server_emotion_.empty()) {
+                face = server_emotion_.c_str();
+            }
+            const char* resolved = ResolveFaceLocked(face);
+            if (panel_off_) {
+                return;  // screen is off: keep GIF paused until SetPowerSaveMode(false)
+            }
+            if (ShowFaceGifLocked(resolved)) {
+                return;  // an animated face is showing
+            }
         }
     }
     auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
@@ -609,11 +628,37 @@ void OledDisplay::SetTheme(Theme* theme) {
 }
 
 void OledDisplay::SetPowerSaveMode(bool on) {
-    if (panel_) {
+    bool should_turn_off = power_save_display_off_;
+    if (!should_turn_off) {
         Settings settings("wifi", false);
-        if (settings.GetBool("power_save_display_off", false)) {
-            esp_lcd_panel_disp_on_off(panel_, !on);
-        }
+        should_turn_off = settings.GetBool("power_save_display_off", false);
     }
-    LvglDisplay::SetPowerSaveMode(on);
+
+    if (on) {
+        LvglDisplay::SetPowerSaveMode(true);
+        DisplayLockGuard lock(this);
+        if (should_turn_off && !panel_off_) {
+            panel_off_ = true;
+            if (gif_controller_) {
+                gif_controller_->Pause();
+            }
+            if (panel_ != nullptr) {
+                esp_lcd_panel_disp_on_off(panel_, false);
+            }
+        }
+    } else {
+        {
+            DisplayLockGuard lock(this);
+            if (panel_off_) {
+                panel_off_ = false;
+                if (panel_ != nullptr) {
+                    esp_lcd_panel_disp_on_off(panel_, true);
+                }
+                if (gif_controller_) {
+                    gif_controller_->Resume();
+                }
+            }
+        }
+        LvglDisplay::SetPowerSaveMode(false);
+    }
 }

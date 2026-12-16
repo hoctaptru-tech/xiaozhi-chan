@@ -63,6 +63,7 @@ private:
     RobotLed* led_ = nullptr;
     RobotGestures* gestures_ = nullptr;
     DeviceState prev_state_ = kDeviceStateUnknown;  // only touched from the main loop
+    bool wake_prepared_ = false;                    // true when PrepareWakeUp() already beeped and shook
     
 
     void InitializePowerManager() {
@@ -157,6 +158,7 @@ private:
 
         auto* oled = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
         oled->SetFaceOnly(true);  // animated face fills the screen, no text or status bar
+        oled->SetPowerSaveDisplayOff(true);  // turn off OLED and pause GIF on sleep
         display_ = oled;
     }
 
@@ -223,17 +225,20 @@ private:
             gestures_->OnStateChanged(state);
 
             // Beep when a conversation starts from standby (wake word or button).
-            // By default the wake-word path is silent (SEND_WAKE_WORD_DATA waits for a server
-            // greeting). The listening handler resets the audio decoder after this callback,
-            // which would swallow a sound queued right now, so play it a moment later from
-            // the main loop. Change the sound by editing Lang::Sounds::OGG_POPUP below
-            // (others: OGG_SUCCESS, OGG_EXCLAMATION, OGG_VIBRATION).
+            // For wake words, PrepareWakeUp() already played the beep and finished the shake
+            // before sending the wake-word trigger, so skip repeating them here.
             if (state == kDeviceStateListening &&
                 (prev_state_ == kDeviceStateIdle || prev_state_ == kDeviceStateConnecting)) {
-                Application::GetInstance().Schedule([]() {
-                    Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
-                });
-                gestures_->OnWake();  // the shake starts right after the beep
+                if (wake_prepared_) {
+                    wake_prepared_ = false;
+                } else {
+                    Application::GetInstance().Schedule([]() {
+                        Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+                    });
+                    gestures_->OnWake();  // the shake starts right after the beep
+                }
+            } else if (state == kDeviceStateIdle) {
+                wake_prepared_ = false;
             }
             prev_state_ = state;
         });
@@ -362,6 +367,16 @@ public:
             power_save_timer_->WakeUp();
         }
         WifiBoard::SetPowerSaveLevel(level);
+    }
+
+    virtual void PrepareWakeUp(std::function<void()> on_ready) override {
+        wake_prepared_ = true;
+        Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+        if (gestures_ != nullptr) {
+            gestures_->OnWake(std::move(on_ready));
+        } else if (on_ready) {
+            on_ready();
+        }
     }
 };
 

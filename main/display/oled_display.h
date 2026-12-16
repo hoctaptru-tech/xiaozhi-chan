@@ -28,6 +28,8 @@ private:
     std::unique_ptr<LvglGif> gif_controller_ = nullptr;
     std::string current_face_;
     bool face_only_ = false;
+    bool power_save_display_off_ = false;
+    bool panel_off_ = false;
 
     // Face-only mode: which face to show depends on the conversation state.
     enum class FaceState { kOther, kIdle, kConnecting, kListening, kSpeaking };
@@ -39,8 +41,8 @@ private:
 
     void SetupUI_128x64();
     void SetupUI_128x32();
-    bool ShowFaceGif(const char* emotion);
-    void ApplyFace(const char* emotion);
+    bool ShowFaceGifLocked(const char* emotion);
+    const char* ResolveFaceLocked(const char* emotion) const;
 
 public:
     OledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel, int width,
@@ -50,6 +52,9 @@ public:
     // Opt-in: show only an animated face (GIF) on the whole screen.
     // Must be called before SetupUI(). Only applies to 128x64 panels.
     void SetFaceOnly(bool on) { face_only_ = on; }
+
+    // Opt-in: turn off the OLED panel and pause GIF animation in SetPowerSaveMode(true).
+    void SetPowerSaveDisplayOff(bool on) { power_save_display_off_ = on; }
 
     virtual void SetupUI() override;
     virtual void SetStatus(const char* status) override;

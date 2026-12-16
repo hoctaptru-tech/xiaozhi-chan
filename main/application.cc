@@ -987,6 +987,20 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
         }
     }
 
+#if CONFIG_SEND_WAKE_WORD_DATA
+    board.PrepareWakeUp([this, wake_word]() {
+        Schedule([this, wake_word]() { FinishWakeWordInvoke(wake_word); });
+    });
+#else
+    FinishWakeWordInvoke(wake_word);
+#endif
+}
+
+void Application::FinishWakeWordInvoke(const std::string& wake_word) {
+    if (GetDeviceState() != kDeviceStateConnecting) {
+        return;
+    }
+
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
 #if CONFIG_SEND_WAKE_WORD_DATA
     // Encode and send the wake word data to the server

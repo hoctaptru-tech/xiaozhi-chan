@@ -4,8 +4,14 @@
 #include "device_state.h"
 #include "motor_arbiter.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <initializer_list>
+#include <mutex>
+#include <utility>
 
 #include <esp_random.h>
 #include <freertos/FreeRTOS.h>
@@ -28,6 +34,7 @@ public:
     static constexpr bool kSpeakGestures = false;
     static constexpr int kWakeDelayMs = 600;         // the beep (~0.5 s) plays first, then the shake
     static constexpr int kWakeSpeed = 90;            // 0..100 (also capped by MotorArbiter::kMaxGestureSpeed)
+    static constexpr int kStepPauseMs = 150;         // pause between left/right steps so motors settle clearly
     static constexpr int kSpeakSpeed = 60;
     static constexpr int kAckChancePercent = 70;     // "got it" nod when the answer starts
     static constexpr int kSpeakChancePercent = 60;   // chance to move at each turn; else stand still
@@ -47,12 +54,20 @@ public:
 
     // Called on every device state change. Never blocks.
     void OnStateChanged(DeviceState state) {
-        // The wake-up shake must not be cut short when the robot goes straight on to
-        // listening (that was the "twitch and stop"). Any other state still cancels it.
-        if (state == kDeviceStateListening && wake_in_progress_.load()) {
+        // The wake-up shake must not be cut short while waking up (Connecting ->
+        // Listening -> Speaking). Any other state (Idle, errors, etc.) cancels it.
+        if ((state == kDeviceStateConnecting || state == kDeviceStateListening ||
+             state == kDeviceStateSpeaking) &&
+            wake_in_progress_.load()) {
+            state_.store(state);
             return;
         }
         wake_in_progress_.store(false);
+        wake_pending_.store(false);
+        {
+            std::lock_guard<std::mutex> lock(wake_cb_mutex_);
+            on_wake_done_ = nullptr;
+        }
         state_.store(state);
         generation_.fetch_add(1);
         if (task_ != nullptr) {
@@ -61,8 +76,19 @@ public:
     }
 
     // Called when a conversation starts (same moment as the wake beep). The shake starts
-    // kWakeDelayMs later, so the beep always comes first.
-    void OnWake() {
+    // kWakeDelayMs later, so the beep always comes first. Optional on_done runs after
+    // the shake finishes (or immediately if gestures are disabled).
+    void OnWake(std::function<void()> on_done = nullptr) {
+        if (!enabled_.load()) {
+            if (on_done) {
+                on_done();
+            }
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(wake_cb_mutex_);
+            on_wake_done_ = std::move(on_done);
+        }
         generation_.fetch_add(1);  // before the flags, so the task reads the new value
         wake_in_progress_.store(true);
         wake_pending_.store(true);
@@ -74,9 +100,19 @@ public:
     // Turn all gestures on/off at runtime. Stops anything in progress.
     void SetEnabled(bool enabled) {
         enabled_.store(enabled);
+        std::function<void()> pending_done;
+        if (!enabled) {
+            wake_pending_.store(false);
+            wake_in_progress_.store(false);
+            std::lock_guard<std::mutex> lock(wake_cb_mutex_);
+            pending_done = std::move(on_wake_done_);
+        }
         generation_.fetch_add(1);
         if (task_ != nullptr) {
             xTaskNotifyGive(task_);
+        }
+        if (pending_done) {
+            pending_done();
         }
     }
 
@@ -94,6 +130,8 @@ private:
     std::atomic<bool> enabled_{true};
     std::atomic<bool> wake_in_progress_{false};
     std::atomic<bool> wake_pending_{false};
+    std::mutex wake_cb_mutex_;
+    std::function<void()> on_wake_done_;
 
     static void TaskEntry(void* arg) { static_cast<RobotGestures*>(arg)->Run(); }
 
@@ -104,15 +142,29 @@ private:
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             const uint32_t gen = generation_.load();
             if (!enabled_.load()) {
+                wake_pending_.store(false);
+                wake_in_progress_.store(false);
                 continue;
             }
             if (wake_pending_.exchange(false)) {
                 const uint32_t wake_gen = generation_.load();
                 // Beep first, then shake
-                if (Wait(wake_gen, kWakeDelayMs)) {
-                    PlaySteps(wake_gen, {{-1, kWakeSpeed, 180}, {+1, kWakeSpeed, 480}, {-1, kWakeSpeed, 300}});
-                }
+                const bool completed =
+                    Wait(wake_gen, kWakeDelayMs) &&
+                    PlaySteps(wake_gen, {{-1, kWakeSpeed, 240}, {+1, kWakeSpeed, 560}, {-1, kWakeSpeed, 320}});
                 wake_in_progress_.store(false);
+                std::function<void()> done;
+                {
+                    std::lock_guard<std::mutex> lock(wake_cb_mutex_);
+                    done = std::move(on_wake_done_);
+                }
+                if (done && !Cancelled(wake_gen)) {
+                    done();
+                }
+                if (completed && kSpeakGestures && state_.load() == kDeviceStateSpeaking &&
+                    !Cancelled(wake_gen)) {
+                    SpeakLoop(wake_gen);
+                }
                 continue;
             }
             switch (state_.load()) {
@@ -130,23 +182,28 @@ private:
     // Plays the steps one by one; returns false if refused or aborted.
     bool PlaySteps(uint32_t gen, std::initializer_list<Step> steps) {
         auto should_abort = [this, gen]() { return Cancelled(gen); };
+        size_t i = 0;
         for (const auto& s : steps) {
             const int ms = s.ms * (s.dir < 0 ? kLeftTurnPercent : kRightTurnPercent) / 100;
             if (Cancelled(gen) || !arbiter_->GestureTurn(s.dir, s.speed, ms, should_abort)) {
                 return false;
             }
-            vTaskDelay(pdMS_TO_TICKS(40));  // let the motors settle before reversing
+            if (++i < steps.size() && !Wait(gen, kStepPauseMs)) {
+                return false;
+            }
         }
         return true;
     }
 
     // Waits wait_ms in small slices. Returns false if cancelled meanwhile.
     bool Wait(uint32_t gen, uint32_t wait_ms) {
-        for (uint32_t t = 0; t < wait_ms; t += 100) {
+        for (uint32_t elapsed = 0; elapsed < wait_ms;) {
             if (Cancelled(gen)) {
                 return false;
             }
-            vTaskDelay(pdMS_TO_TICKS(100));
+            const uint32_t slice = std::min<uint32_t>(50, wait_ms - elapsed);
+            vTaskDelay(pdMS_TO_TICKS(slice));
+            elapsed += slice;
         }
         return !Cancelled(gen);
     }
